@@ -171,8 +171,12 @@ def cheapest_block(
     window_start: time,
     window_end: time,
     block_minutes: int,
+    not_before: datetime | None = None,
 ) -> Block | None:
     """Cheapest run of consecutive slots of `block_minutes` inside the window.
+
+    Blocks that start before `not_before` are skipped, so replanning during the
+    day never picks a moment that has already passed.
 
     The block must start at or after `window_start` and end at or before
     `window_end` on the given day. The average is weighted by slot length.
@@ -183,6 +187,8 @@ def cheapest_block(
 
     for first_index, first in enumerate(day_slots):
         if first.start.time() < window_start:
+            continue
+        if not_before is not None and first.start < not_before:
             continue
         block_end = first.start + length
         tz = first.start.tzinfo

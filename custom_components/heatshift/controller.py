@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 import logging
 from typing import Any
 
@@ -128,6 +128,9 @@ class HeatShiftController:
         self._listeners: list[CALLBACK_TYPE] = []
         self._update_callbacks: set[Callable[[], None]] = set()
         self._dhw_unsub: CALLBACK_TYPE | None = None
+        self._dhw_done_on: date | None = None
+        self._dhw_sent = False
+        self._dhw_busy = False
         self._morning_unsubs: list[CALLBACK_TYPE] = []
         self._morning_restore_setpoint: float | None = None
         self._boost_by_us = False
@@ -178,7 +181,14 @@ class HeatShiftController:
             self.daily = {str(k): float(v) for k, v in (stored.get("daily") or {}).items()}
         else:
             self.learned = LearnedCorrection.from_dict(stored)
+        self._restore_dhw(stored.get("dhw"))
         await self._async_update_forecast()
+        if self.water_heater:
+            self._listeners.append(
+                async_track_state_change_event(
+                    self.hass, [self.water_heater], self._handle_water_heater_change
+                )
+            )
         self._listeners.append(
             async_track_time_change(self.hass, self._handle_hourly, minute=2, second=0)
         )
@@ -221,9 +231,7 @@ class HeatShiftController:
         for unsub in self._listeners:
             unsub()
         self._listeners.clear()
-        if self._dhw_unsub:
-            self._dhw_unsub()
-            self._dhw_unsub = None
+        self._cancel_dhw_timer()
         await self._store.async_save(self._store_data())
         if self.enabled:
             await self._async_release()
@@ -376,7 +384,27 @@ class HeatShiftController:
         # Keep 30 days of daily averages.
         keep = dict(sorted(self.daily.items())[-30:])
         self.daily = keep
-        return {"learned": self.learned.to_dict(), "daily": keep}
+        data: dict[str, Any] = {"learned": self.learned.to_dict(), "daily": keep}
+        if self._dhw_done_on:
+            data["dhw"] = {"done_on": self._dhw_done_on.isoformat()}
+            if self.dhw_block:
+                data["dhw"] |= {
+                    "start": self.dhw_block.start.isoformat(),
+                    "end": self.dhw_block.end.isoformat(),
+                    "average": self.dhw_block.average,
+                }
+        return data
+
+    def _restore_dhw(self, stored: dict[str, Any] | None) -> None:
+        """Remember after a restart that today's hot water was already made."""
+        done_on = dt_util.parse_date(str((stored or {}).get("done_on", "")))
+        if stored is None or done_on != dt_util.now().date():
+            return
+        self._dhw_done_on = done_on
+        start = dt_util.parse_datetime(str(stored.get("start", "")))
+        end = dt_util.parse_datetime(str(stored.get("end", "")))
+        if start and end:
+            self.dhw_block = Block(start=start, end=end, average=float(stored["average"]))
 
     def _reference(self, cops: list[float | None]) -> float:
         """The user's normal heat cost: recent history, or a start value."""
@@ -549,25 +577,48 @@ class HeatShiftController:
             for (slot, cop, cost), decision in zip(costs, decisions)
         ]
 
+    @property
+    def dhw_done(self) -> bool:
+        """Whether today's hot-water run has started or was not needed."""
+        return self._dhw_done_on == dt_util.now().date()
+
     def _plan_dhw(self) -> None:
-        if self._dhw_unsub:
-            self._dhw_unsub()
-            self._dhw_unsub = None
-        self.dhw_block = None
+        """Plan today's hot-water block; a block that began or is done stays put."""
         if not self.water_heater or not self.options[CONF_DHW_ENABLED]:
+            self._cancel_dhw_timer()
+            self.dhw_block = None
+            return
+        now = dt_util.now()
+        block = self.dhw_block
+        if block and dt_util.as_local(block.start).date() != now.date():
+            block = None
+        if self.dhw_done or (block and block.start <= now < block.end):
+            self.dhw_block = block
             return
         dhw_costs = [item[2] for item in self._cost_slots(float(self.options[CONF_DHW_LWT]))]
-        self.dhw_block = cheapest_block(
+        planned = cheapest_block(
             dhw_costs,
-            dt_util.now().date(),
+            now.date(),
             _parse_time(self.options[CONF_DHW_WINDOW_START], DEFAULT_OPTIONS[CONF_DHW_WINDOW_START]),
             _parse_time(self.options[CONF_DHW_WINDOW_END], DEFAULT_OPTIONS[CONF_DHW_WINDOW_END]),
             int(self.options[CONF_DHW_BLOCK_MINUTES]),
+            not_before=now,
         )
-        if self.dhw_block and self.dhw_block.start > dt_util.now():
-            self._dhw_unsub = async_track_point_in_time(
-                self.hass, self._handle_dhw_start, self.dhw_block.start
-            )
+        if planned is None:
+            # No prices right now, or nothing left today: keep what was planned.
+            self.dhw_block = block
+            return
+        self._cancel_dhw_timer()
+        self.dhw_block = planned
+        self._dhw_unsub = async_track_point_in_time(
+            self.hass, self._handle_dhw_start, planned.start
+        )
+
+    @callback
+    def _cancel_dhw_timer(self) -> None:
+        if self._dhw_unsub:
+            self._dhw_unsub()
+            self._dhw_unsub = None
 
     # ----- steering --------------------------------------------------------
 
@@ -578,6 +629,7 @@ class HeatShiftController:
         if self.enabled:
             await self._async_apply(self.target_value)
             await self._async_tank_guard()
+            await self._async_dhw_run()
         self._notify()
 
     def _may_steer(self, hvac_state: str) -> bool:
@@ -627,8 +679,8 @@ class HeatShiftController:
         state = self.hass.states.get(self.water_heater)
         return state.state if state else None
 
-    async def _async_set_mode(self, mode: str) -> None:
-        await self._async_call(
+    async def _async_set_mode(self, mode: str) -> bool:
+        return await self._async_call(
             "water_heater",
             "set_operation_mode",
             {ATTR_ENTITY_ID: self.water_heater, "operation_mode": mode},
@@ -649,14 +701,55 @@ class HeatShiftController:
 
     async def _handle_dhw_start(self, now: datetime) -> None:
         self._dhw_unsub = None
-        if not self.enabled or not self.water_heater:
+        await self._async_dhw_run()
+        self._notify()
+
+    async def _async_dhw_run(self) -> None:
+        """Start today's hot-water run, and retry every quarter until it runs.
+
+        Called at the start of the block and on every quarter inside it, so a
+        refused command or a short outage does not skip the day.
+        """
+        block = self.dhw_block
+        if not self.enabled or not self.water_heater or block is None:
+            return
+        if self.dhw_done or self._dhw_busy or not block.start <= dt_util.now() < block.end:
             return
         tank = self._tank_temperature()
-        if tank is None or tank >= float(self.options[CONF_DHW_REHEAT_BELOW]):
+        if tank is None:
             return
-        await self._async_set_mode(MODE_BOOST)
-        self._boost_by_us = True
+        if tank >= float(self.options[CONF_DHW_REHEAT_BELOW]):
+            await self._async_dhw_finish()
+            return
+        self._dhw_busy = True
+        try:
+            if self._water_heater_mode() != MODE_BOOST:
+                self._dhw_sent = True
+                if await self._async_set_mode(MODE_BOOST):
+                    self._boost_by_us = True
+            if self._water_heater_mode() == MODE_BOOST:
+                await self._async_dhw_finish()
+        finally:
+            self._dhw_busy = False
+
+    async def _handle_water_heater_change(
+        self, event: Event[EventStateChangedData]
+    ) -> None:
+        """The heat pump confirms our command: today's run has started."""
+        state = event.data["new_state"]
+        if state is None or state.state != MODE_BOOST or not self._dhw_sent:
+            return
+        block = self.dhw_block
+        if self.dhw_done or block is None or not block.start <= dt_util.now() < block.end:
+            return
+        await self._async_dhw_finish()
         self._notify()
+
+    async def _async_dhw_finish(self) -> None:
+        """Mark today as done, also across a restart."""
+        self._dhw_done_on = dt_util.now().date()
+        self._dhw_sent = False
+        await self._store.async_save(self._store_data())
 
     async def _async_morning_check(self) -> None:
         if not (self.enabled and self.water_heater and self.options[CONF_MORNING_ENABLED]):
@@ -729,8 +822,11 @@ class HeatShiftController:
             await self._async_set_mode(MODE_NORMAL)
         self._boost_by_us = False
 
-    async def _async_call(self, domain: str, service: str, data: dict[str, Any]) -> None:
+    async def _async_call(self, domain: str, service: str, data: dict[str, Any]) -> bool:
+        """Call an action; return whether it was accepted."""
         try:
             await self.hass.services.async_call(domain, service, data, blocking=True)
         except (HomeAssistantError, ValueError) as err:
             _LOGGER.warning("HeatShift could not call %s.%s: %s", domain, service, err)
+            return False
+        return True

@@ -92,7 +92,11 @@ class HotWaterStartSensor(HeatShiftEntity, SensorEntity):
         block = self.controller.dhw_block
         if block is None:
             return {}
-        return {"end": block.end.isoformat(), "average_heat_cost": round(block.average, 5)}
+        return {
+            "end": block.end.isoformat(),
+            "average_heat_cost": round(block.average, 5),
+            "done": self.controller.dhw_done,
+        }
 
 
 class CopSensor(HeatShiftEntity, SensorEntity):
